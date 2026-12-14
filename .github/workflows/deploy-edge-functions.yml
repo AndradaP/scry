@@ -53,4 +53,7 @@ jobs:
             echo "SUPABASE_ACCESS_TOKEN is not set. Add it under repo Settings -> Secrets and variables -> Actions."
             exit 1
           fi
-          supabase functions deploy generate-teardown --project-ref "$PROJECT_REF"
+          # --yes: CI has no terminal, and the CLI asks to confirm a
+          # production deploy. --remote replaces --project-ref, which the
+          # CLI deprecated and removes in v4.
+          supabase functions deploy generate-teardown --remote "$PROJECT_REF" --yes
