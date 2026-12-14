@@ -43,6 +43,23 @@ function getUserFromJwt(authHeader: string | null): { userId: string | null; use
   }
 }
 
+// Claude returns `content` as a list of blocks, not a single text field.
+// claude-opus-5-5 runs adaptive thinking and cannot turn it off, so block 0
+// is a thinking block (its text empty unless display is requested) and the
+// model's actual output sits after it. Reading content[0].text therefore
+// yields undefined on a response that succeeded, which is indistinguishable
+// from an empty reply at the call site — the teardown is generated, billed,
+// and then thrown away. Always pick the text blocks out by type.
+function extractText(data: unknown): string {
+  const blocks = (data as { content?: unknown })?.content;
+  if (!Array.isArray(blocks)) return "";
+  return blocks
+    .filter((b) => b?.type === "text" && typeof b.text === "string")
+    .map((b) => b.text as string)
+    .join("")
+    .trim();
+}
+
 const DIMENSION_SEEDS = [
   "positioning|differentiation|competitive moat",
   "feature design|usability|interaction design",
@@ -97,7 +114,7 @@ Scry analyzes digital products only — software, apps, and SaaS. Do not generat
   });
 
   const data = await response.json();
-  const text = data?.content?.[0]?.text?.trim();
+  const text = extractText(data);
   if (!text) {
     console.error("generateSearchQueries API error:", JSON.stringify(data));
     return DIMENSION_SEEDS;
@@ -163,7 +180,7 @@ ${userTeardown}`;
   });
 
   const data = await response.json();
-  const text = data?.content?.[0]?.text?.trim();
+  const text = extractText(data);
 
   try {
     const clean = text.replace(/```json\n?|\n?```/g, "").trim();
@@ -690,11 +707,12 @@ RULES:
   });
 
   const data = await response.json();
-  if (!data?.content?.[0]?.text) {
+  const text = extractText(data);
+  if (!text) {
     console.error("Lenny's Lens API error:", JSON.stringify(data));
     return "";
   }
-  return data.content[0].text.trim();
+  return text;
 }
 
 async function callMainModel(systemPrompt: string, userMessage: string): Promise<Record<string, unknown>> {
@@ -713,7 +731,7 @@ async function callMainModel(systemPrompt: string, userMessage: string): Promise
     }),
   }).then(r => r.json());
 
-  const text = mainResponse?.content?.[0]?.text;
+  const text = extractText(mainResponse);
   if (!text) {
     console.error("callMainModel API error:", JSON.stringify(mainResponse));
     throw new Error("No content in Claude response");
@@ -768,7 +786,7 @@ Output ONLY the pipe-delimited query string. No explanation, no markdown, no quo
   });
 
   const data = await response.json();
-  const text = data?.content?.[0]?.text?.trim();
+  const text = extractText(data);
   if (!text || text === "UNKNOWN" || !text.includes("|")) {
     if (text && text !== "UNKNOWN") console.error("extractCategorySignal unexpected output:", text);
     return null;
