@@ -7,7 +7,7 @@ import { singleProductPrompt } from "./prompts.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "../../.env.local") });
 
-const MODEL = "claude-sonnet-4-5";
+const MODEL = "claude-opus-5-5";
 const DEV_EMAIL = "ioana.andrada.api@gmail.com";
 
 const supabase = createClient(
@@ -88,8 +88,9 @@ async function runClaudeVanilla(product) {
 
 async function runClaudeWeb(product) {
   const prompt = singleProductPrompt(product);
-  // claude-sonnet-4-5 predates Sonnet 4.6/Opus 4.6 — it only supports the
-  // basic web_search tool, not the _20260209 dynamic-filtering variant.
+  // Kept on the basic web_search tool after the move to claude-opus-5-5,
+  // which also supports the newer dynamic-filtering variant. Not switched
+  // here because it was not exercised against the API during that swap.
   const data = await callAnthropic(prompt, [
     { type: "web_search_20250305", name: "web_search" },
   ]);

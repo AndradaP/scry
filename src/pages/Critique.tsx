@@ -13,6 +13,8 @@ import { saveEntry, getEntry } from "@/lib/history";
 import { FeedbackBar } from "@/components/FeedbackBar";
 import { supabase } from "@/lib/supabase";
 import { logClientError } from "@/lib/errorLogger";
+import { readApiError, hasContent } from "@/lib/apiError";
+import { toast } from "@/hooks/use-toast";
 
 const CRITIQUE_SECTIONS = [
   { key: "overall_assessment", label: "Overall Assessment" },
@@ -209,10 +211,22 @@ const Critique = () => {
         }
       );
 
-      const result = await response.json();
+      const result = await response.json().catch(() => null);
 
-      if (result.error) {
-        setValidationError(result.error);
+      if (!response.ok || !result || typeof result !== "object" || result.error) {
+        setValidationError(readApiError(response.status, result));
+        setIsLoading(false);
+        return;
+      }
+
+      const sections = CRITIQUE_SECTIONS.map((s) => ({
+        key: s.key,
+        label: s.label,
+        content: result[s.key] || "",
+      }));
+
+      if (!hasContent(sections)) {
+        setValidationError("The critique came back empty. Please try again.");
         setIsLoading(false);
         return;
       }
@@ -223,11 +237,6 @@ const Critique = () => {
 
       const newId = crypto.randomUUID();
       setEntryId(newId);
-      const sections = CRITIQUE_SECTIONS.map((s) => ({
-        key: s.key,
-        label: s.label,
-        content: result[s.key] || "",
-      }));
       await saveEntry({
         id: newId,
         product_name: productName || "Untitled Critique",
@@ -283,8 +292,19 @@ const Critique = () => {
 
       if (!isSSE) {
         // Edge function not yet streaming — fall back to JSON
-        const result = await response.json();
-        const assistantMsg: ChatMessage = { id: crypto.randomUUID(), role: "assistant", content: result.reply ?? "" };
+        const result = await response.json().catch(() => null);
+
+        // Includes the 10-message-per-teardown limit, which arrives as a 429
+        // with a reader-facing message. Drop the optimistic user message so
+        // the thread doesn't end on a turn that was never answered.
+        if (!response.ok || !result || typeof result.reply !== "string") {
+          toast({ description: readApiError(response.status, result) });
+          setChatMessages(chatMessages);
+          setChatLoading(false);
+          return;
+        }
+
+        const assistantMsg: ChatMessage = { id: crypto.randomUUID(), role: "assistant", content: result.reply };
         finalMessages = [...newMessages, assistantMsg];
         setChatMessages(finalMessages);
         setChatLoading(false);

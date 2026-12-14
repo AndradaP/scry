@@ -13,6 +13,8 @@ import { saveEntry, getEntry } from "@/lib/history";
 import { FeedbackBar } from "@/components/FeedbackBar";
 import { supabase } from "@/lib/supabase";
 import { logClientError } from "@/lib/errorLogger";
+import { readApiError, hasContent } from "@/lib/apiError";
+import { toast } from "@/hooks/use-toast";
 
 const GENERATE_SECTIONS = [
   { key: "product_overview", label: "Product Overview" },
@@ -121,15 +123,29 @@ const Generate = () => {
         }
       );
     
-      const result = await response.json();
+      const result = await response.json().catch(() => null);
+
+      if (!response.ok || !result || typeof result !== "object") {
+        setGenerateError(readApiError(response.status, result));
+        setIsLoading(false);
+        return;
+      }
+
+      const sections = GENERATE_SECTIONS.map((s) => ({ key: s.key, label: s.label, content: result[s.key] || "" }));
+
+      if (!hasContent(sections)) {
+        setGenerateError("The teardown came back empty. Please try again.");
+        setIsLoading(false);
+        return;
+      }
+
       setTeardown(result);
       setProductUrl(result.product_url ?? "");
       setIsLoading(false);
       window.dispatchEvent(new Event("scry_usage_updated"));
-    
+
       const newId = crypto.randomUUID();
       setEntryId(newId);
-      const sections = GENERATE_SECTIONS.map((s) => ({ key: s.key, label: s.label, content: result[s.key] || "" }));
       await saveEntry({
         id: newId,
         product_name: productName,
@@ -185,8 +201,19 @@ const Generate = () => {
 
       if (!isSSE) {
         // Edge function not yet streaming — fall back to JSON
-        const result = await response.json();
-        const assistantMsg: ChatMessage = { id: crypto.randomUUID(), role: "assistant", content: result.reply ?? "" };
+        const result = await response.json().catch(() => null);
+
+        // Includes the 10-message-per-teardown limit, which arrives as a 429
+        // with a reader-facing message. Drop the optimistic user message so
+        // the thread doesn't end on a turn that was never answered.
+        if (!response.ok || !result || typeof result.reply !== "string") {
+          toast({ description: readApiError(response.status, result) });
+          setChatMessages(chatMessages);
+          setChatLoading(false);
+          return;
+        }
+
+        const assistantMsg: ChatMessage = { id: crypto.randomUUID(), role: "assistant", content: result.reply };
         finalMessages = [...newMessages, assistantMsg];
         setChatMessages(finalMessages);
         setChatLoading(false);

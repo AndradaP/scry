@@ -1,6 +1,6 @@
 // Minimal Claude client for the judge backend, mirroring gemini.mjs's shape
 // ({ name, complete(promptText) }). Uses the same model run-eval.mjs's
-// baseline arms were generated with (claude-sonnet-4-5), per
+// baseline arms were generated with (claude-opus-5-5), per
 // orchestration-design.md §2's JUDGE_BACKENDS example.
 //
 // Worth flagging, not resolved here: this means the Claude judge shares a
@@ -12,7 +12,7 @@
 
 import { recordUsage, assertUnderBudget } from "./budget.mjs";
 
-const MODEL = "claude-sonnet-4-5";
+const MODEL = "claude-opus-5-5";
 
 export function createClaudeBackend(apiKey = process.env.ANTHROPIC_API_KEY) {
   return {

@@ -683,7 +683,7 @@ RULES:
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-5",
+      model: "claude-opus-5-5",
       max_tokens: 400,
       messages: [{ role: "user", content: prompt }],
     }),
@@ -706,7 +706,7 @@ async function callMainModel(systemPrompt: string, userMessage: string): Promise
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-5",
+      model: "claude-opus-5-5",
       max_tokens: 3500,
       system: systemPrompt,
       messages: [{ role: "user", content: userMessage }],
@@ -880,7 +880,7 @@ ${teardownContext}`;
           "anthropic-version": "2023-06-01",
         },
         body: JSON.stringify({
-          model: "claude-sonnet-4-5",
+          model: "claude-opus-5-5",
           max_tokens: 2000,
           stream: true,
           system: systemPrompt,

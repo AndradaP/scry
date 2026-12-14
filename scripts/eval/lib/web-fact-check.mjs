@@ -24,7 +24,7 @@
 
 import { recordUsage, assertUnderBudget } from "./budget.mjs";
 
-const MODEL = "claude-sonnet-4-5";
+const MODEL = "claude-opus-5-5";
 
 function extractText(data) {
   return (data?.content ?? [])
