@@ -56,4 +56,4 @@ jobs:
           # --yes: CI has no terminal, and the CLI asks to confirm a
           # production deploy. --remote replaces --project-ref, which the
           # CLI deprecated and removes in v4.
-          supabase functions deploy generate-teardown --remote "$PROJECT_REF" --yes
+          supabase functions deploy generate-teardown --remote="$PROJECT_REF" --yes
