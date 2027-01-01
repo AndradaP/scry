@@ -195,14 +195,8 @@ subagents, staged for review, none applied/integrated yet):**
   `generate-teardown` response keys for baseline extraction need confirming.
 
 **Security items found along the way, flagged but not fixed:**
-- `generate-teardown`'s `getUserFromJwt` only base64-decodes the JWT
-  payload, never verifies the signature — any forged 3-part token with a
-  fabricated user_id is accepted. The eval's own dev-bypass currently
-  depends on this exact hole to authenticate. **Must fix before any wider
-  release or before real testers touch the app again** — but fixing it will
-  break the eval's current auth method, so the eval script will need a real
-  replacement (most likely the Supabase service role key directly) when
-  that happens.
+- `generate-teardown` authentication: fixed. The eval script now sends
+  `SCRY_SERVICE_KEY` (from `.env.local`) instead of a user token.
 - Pre-existing migration-history drift on the Supabase project (phantom
   versions in remote history not matching local files) — blocks
   `supabase db push` until someone runs a migration repair. Left alone
@@ -423,8 +417,6 @@ decision, not a snap model pick.
    cost-reduction opportunity for whatever Phase 3 looks like.
 
 **Not blocking, but don't let them quietly rot:**
-- Fix JWT signature verification before any wider beta (flagged 2026-08-23,
-  still not fixed).
 - Email LennyData directly about durable server-side access options (asked,
   not yet sent as far as this record shows).
 - Migration-history repair (pre-existing drift, unrelated to the two new

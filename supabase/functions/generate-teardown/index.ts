@@ -1,10 +1,26 @@
 import { createClient } from "@supabase/supabase-js";
+import { authenticate } from "./auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHAT_MESSAGE_LIMIT = 10;
+const DAILY_TEARDOWN_LIMIT = 5;
+
+// Service-role client, used for the archive corpus only. Per-user reads and
+// writes go through the caller's own client (caller.db): service_role has no
+// grants on teardowns or usage_limits, so limits checked with it silently
+// pass.
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL") ?? "",
   Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
@@ -27,19 +43,6 @@ function getLocalDate(timezone: string): string {
     return new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(new Date());
   } catch {
     return new Date().toISOString().slice(0, 10);
-  }
-}
-
-function getUserFromJwt(authHeader: string | null): { userId: string | null; userEmail: string | null } {
-  if (!authHeader?.startsWith("Bearer ")) return { userId: null, userEmail: null };
-  const token = authHeader.slice(7);
-  const parts = token.split(".");
-  if (parts.length !== 3) return { userId: null, userEmail: null };
-  try {
-    const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-    return { userId: payload.sub ?? null, userEmail: payload.email ?? null };
-  } catch {
-    return { userId: null, userEmail: null };
   }
 }
 
@@ -851,32 +854,80 @@ Deno.serve(async (req) => {
   }
 
   try {
+    // Nothing below may run for an unverified caller: every path spends money.
+    const auth = await authenticate(req);
+    if (!auth.ok) {
+      return jsonResponse(auth.status, { error: auth.error, message: auth.message });
+    }
+    const { caller } = auth;
+
     const body = await req.json();
     const { productName, mode, userTeardown, chatMessages, teardownContext, teardownId, timezone, debug, focus } = body;
 
-    const { userId, userEmail } = getUserFromJwt(req.headers.get("Authorization"));
-    const isDevUser = userEmail === DEV_EMAIL;
-    // Eval-only instrumentation (corpus retrieval + citation scrub counts). Gated to the
-    // dev-bypass user so ordinary product traffic never carries this extra payload.
-    const includeDebug = debug === true && isDevUser;
+    // Service callers check that teardowns work; they get no other mode.
+    if (caller.kind === "service" && mode !== "generate") {
+      return jsonResponse(403, { error: "forbidden", message: "Service callers can only generate teardowns." });
+    }
+
+    const isDevUser = caller.kind === "user" && caller.userEmail === DEV_EMAIL;
+    // Eval-only instrumentation (corpus retrieval + citation scrub counts). Gated to
+    // service callers and the dev user so ordinary product traffic never carries
+    // this extra payload.
+    const includeDebug = debug === true && (isDevUser || caller.kind === "service");
     const tz = getTimezoneAbbr(typeof timezone === "string" ? timezone : undefined);
     const today = getLocalDate(typeof timezone === "string" ? timezone : "UTC");
 
     // ── Chat mode ────────────────────────────────────────────────────────────
     if (mode === "chat") {
-      // Chat rate limit: 10 messages per teardown
-      if (!isDevUser && teardownId) {
-        const { data: teardownRow } = await supabase
-          .from("teardowns")
-          .select("chat_message_count")
-          .eq("id", teardownId)
-          .single();
+      // Unreachable for service callers (refused above); narrows the type.
+      if (caller.kind !== "user") throw new Error("Chat requires a signed-in user");
 
-        if ((teardownRow?.chat_message_count ?? 0) >= 10) {
-          return new Response(JSON.stringify({
+      if (typeof teardownId !== "string" || !UUID_PATTERN.test(teardownId)) {
+        return jsonResponse(400, { error: "A saved teardown is required to chat." });
+      }
+
+      // Filtered by owner as well as RLS, because RLS also lets anyone read a
+      // publicly shared teardown, and sharing one doesn't share its chat.
+      const { data: teardownRow, error: teardownError } = await caller.db
+        .from("teardowns")
+        .select("chat_message_count")
+        .eq("id", teardownId)
+        .eq("user_id", caller.userId)
+        .maybeSingle();
+      if (teardownError) throw new Error(`Chat limit lookup failed: ${teardownError.message}`);
+      if (!teardownRow) {
+        return jsonResponse(404, {
+          error: "teardown_not_found",
+          message: "This teardown wasn't found or you don't have access to it.",
+        });
+      }
+
+      // Chat rate limit: 10 messages per teardown
+      if (!isDevUser) {
+        const used = teardownRow.chat_message_count ?? 0;
+        if (used >= CHAT_MESSAGE_LIMIT) {
+          return jsonResponse(429, {
             error: "chat_limit_exceeded",
-            message: `You've reached the 10 message limit for this teardown. Your limit resets at midnight ${tz}.`,
-          }), { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+            message: `You've reached the ${CHAT_MESSAGE_LIMIT} message limit for this teardown.`,
+          });
+        }
+
+        // Count the message before paying for the reply. Matching on the count
+        // just read means that of several simultaneous messages only one is
+        // counted and answered, so they can't share a slot.
+        const { data: counted, error: countError } = await caller.db
+          .from("teardowns")
+          .update({ chat_message_count: used + 1 })
+          .eq("id", teardownId)
+          .eq("user_id", caller.userId)
+          .eq("chat_message_count", used)
+          .select("id");
+        if (countError) throw new Error(`Chat limit update failed: ${countError.message}`);
+        if (!counted?.length) {
+          return jsonResponse(409, {
+            error: "chat_busy",
+            message: "Another message is still being sent. Please try again.",
+          });
         }
       }
 
@@ -908,10 +959,6 @@ ${teardownContext}`;
 
       if (!anthropicResponse.body) {
         throw new Error("No streaming body from Anthropic");
-      }
-
-      if (teardownId) {
-        await supabase.rpc("increment_chat_count", { p_teardown_id: teardownId });
       }
 
       const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
@@ -959,19 +1006,20 @@ ${teardownContext}`;
     }
 
     // ── Daily teardown rate limit ────────────────────────────────────────────
-    if (userId && !isDevUser) {
-      const { data: usageRow } = await supabase
+    if (caller.kind === "user" && !isDevUser) {
+      const { data: usageRow, error: usageError } = await caller.db
         .from("usage_limits")
         .select("teardown_count")
-        .eq("user_id", userId)
+        .eq("user_id", caller.userId)
         .eq("date", today)
-        .single();
+        .maybeSingle();
+      if (usageError) throw new Error(`Daily limit lookup failed: ${usageError.message}`);
 
-      if ((usageRow?.teardown_count ?? 0) >= 5) {
-        return new Response(JSON.stringify({
+      if ((usageRow?.teardown_count ?? 0) >= DAILY_TEARDOWN_LIMIT) {
+        return jsonResponse(429, {
           error: "daily_limit_exceeded",
-          message: `You've used all 5 of your teardowns today. Your limit resets at midnight ${tz}.`,
-        }), { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+          message: `You've used all ${DAILY_TEARDOWN_LIMIT} of your teardowns today. Your limit resets at midnight ${tz}.`,
+        });
       }
     }
 
@@ -1252,8 +1300,13 @@ ${digitalProductsConstraint}`;
     lennysLens = lennysLens.replace(/^#[^\n]*\n+/, "").trim();
     parsed.lennys_lens = lennysLens;
 
-    if (userId && !isDevUser) {
-      await supabase.rpc("increment_usage", { p_user_id: userId, p_date: today });
+    if (caller.kind === "user" && !isDevUser) {
+      const { error: usageError } = await caller.db.rpc("increment_usage", {
+        p_user_id: caller.userId,
+        p_date: today,
+      });
+      // The teardown is already paid for, so return it even if this failed.
+      if (usageError) console.error("increment_usage failed:", usageError.message);
     }
 
     if (includeDebug) {
