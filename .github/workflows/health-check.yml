@@ -1,0 +1,28 @@
+# Generates one real teardown in production and fails if any section is
+# missing, so an outage (a retired model, a cut-off response) is noticed even
+# when nobody is using the app. GitHub emails on a failed scheduled run.
+#
+# Each run costs one teardown. GitHub pauses schedules in public repos after
+# 60 days without repo activity; re-enable from the Actions tab.
+name: Health Check
+
+on:
+  schedule:
+    # 09:00 UTC on the 1st and 15th. Cron has no "every other week".
+    - cron: "0 9 1,15 * *"
+  # Run it on demand from the Actions tab, e.g. after a deploy.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  teardown:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/health-check.mjs
