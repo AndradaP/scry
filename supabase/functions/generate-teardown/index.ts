@@ -16,11 +16,15 @@ function jsonResponse(status: number, body: unknown): Response {
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHAT_MESSAGE_LIMIT = 10;
 const DAILY_TEARDOWN_LIMIT = 5;
+// Users create and delete their own teardown rows, so the per-teardown limit
+// alone does not bound chat. This is a full day's teardowns, fully used.
+const DAILY_CHAT_LIMIT = DAILY_TEARDOWN_LIMIT * CHAT_MESSAGE_LIMIT;
+// Failed generations give their slot back, but can still cost money.
+const DAILY_RELEASE_LIMIT = 5;
 
-// Service-role client, used for the archive corpus only. Per-user reads and
-// writes go through the caller's own client (caller.db): service_role has no
-// grants on teardowns or usage_limits, so limits checked with it silently
-// pass.
+// Service-role client: reads the archive corpus and is the only thing allowed
+// to change usage counters. It bypasses row level security, so only ever pass
+// it the verified caller.userId, never an id from the request body.
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL") ?? "",
   Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
@@ -28,21 +32,19 @@ const supabase = createClient(
 
 const DEV_EMAIL = "ioana.andrada.api@gmail.com";
 
-function getTimezoneAbbr(timezone: string | undefined): string {
-  if (!timezone) return "UTC";
+// The daily window is the UTC day, decided by the database. The client's
+// timezone only changes how the reset time is written.
+function formatDailyReset(timezone: unknown): string {
+  const reset = new Date();
+  reset.setUTCHours(24, 0, 0, 0);
+  const format = (timeZone: string) =>
+    new Intl.DateTimeFormat("en-US", {
+      timeZone, hour: "numeric", minute: "2-digit", timeZoneName: "short",
+    }).format(reset);
   try {
-    const parts = new Intl.DateTimeFormat("en-US", { timeZone: timezone, timeZoneName: "short" }).formatToParts(new Date());
-    return parts.find(p => p.type === "timeZoneName")?.value ?? "UTC";
+    return format(typeof timezone === "string" && timezone ? timezone : "UTC");
   } catch {
-    return "UTC";
-  }
-}
-
-function getLocalDate(timezone: string): string {
-  try {
-    return new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(new Date());
-  } catch {
-    return new Date().toISOString().slice(0, 10);
+    return format("UTC");
   }
 }
 
@@ -853,6 +855,9 @@ Deno.serve(async (req) => {
     return new Response("ok", { headers: corsHeaders });
   }
 
+  // Set once a daily slot is taken; gives it back if generation fails.
+  let releaseSlot: (() => Promise<void>) | undefined;
+
   try {
     // Nothing below may run for an unverified caller: every path spends money.
     const auth = await authenticate(req);
@@ -874,8 +879,6 @@ Deno.serve(async (req) => {
     // service callers and the dev user so ordinary product traffic never carries
     // this extra payload.
     const includeDebug = debug === true && (isDevUser || caller.kind === "service");
-    const tz = getTimezoneAbbr(typeof timezone === "string" ? timezone : undefined);
-    const today = getLocalDate(typeof timezone === "string" ? timezone : "UTC");
 
     // ── Chat mode ────────────────────────────────────────────────────────────
     if (mode === "chat") {
@@ -890,11 +893,11 @@ Deno.serve(async (req) => {
       // publicly shared teardown, and sharing one doesn't share its chat.
       const { data: teardownRow, error: teardownError } = await caller.db
         .from("teardowns")
-        .select("chat_message_count")
+        .select("id")
         .eq("id", teardownId)
         .eq("user_id", caller.userId)
         .maybeSingle();
-      if (teardownError) throw new Error(`Chat limit lookup failed: ${teardownError.message}`);
+      if (teardownError) throw new Error(`Teardown lookup failed: ${teardownError.message}`);
       if (!teardownRow) {
         return jsonResponse(404, {
           error: "teardown_not_found",
@@ -902,33 +905,29 @@ Deno.serve(async (req) => {
         });
       }
 
-      // Chat rate limit: 10 messages per teardown
+      // Count the message before paying for the reply. The check and the count
+      // are one database step, so simultaneous messages can't share a slot.
       if (!isDevUser) {
-        const used = teardownRow.chat_message_count ?? 0;
-        if (used >= CHAT_MESSAGE_LIMIT) {
+        const { data: outcome, error: countError } = await supabase.rpc("reserve_chat_message", {
+          p_user_id: caller.userId,
+          p_teardown_id: teardownId,
+          p_teardown_limit: CHAT_MESSAGE_LIMIT,
+          p_daily_limit: DAILY_CHAT_LIMIT,
+        });
+        if (countError) throw new Error(`Chat limit update failed: ${countError.message}`);
+        if (outcome === "teardown_limit") {
           return jsonResponse(429, {
             error: "chat_limit_exceeded",
             message: `You've reached the ${CHAT_MESSAGE_LIMIT} message limit for this teardown.`,
           });
         }
-
-        // Count the message before paying for the reply. Matching on the count
-        // just read means that of several simultaneous messages only one is
-        // counted and answered, so they can't share a slot.
-        const { data: counted, error: countError } = await caller.db
-          .from("teardowns")
-          .update({ chat_message_count: used + 1 })
-          .eq("id", teardownId)
-          .eq("user_id", caller.userId)
-          .eq("chat_message_count", used)
-          .select("id");
-        if (countError) throw new Error(`Chat limit update failed: ${countError.message}`);
-        if (!counted?.length) {
-          return jsonResponse(409, {
-            error: "chat_busy",
-            message: "Another message is still being sent. Please try again.",
+        if (outcome === "daily_limit") {
+          return jsonResponse(429, {
+            error: "daily_chat_limit_exceeded",
+            message: `You've sent all ${DAILY_CHAT_LIMIT} of your chat messages today. Your limit resets at ${formatDailyReset(timezone)}.`,
           });
         }
+        if (outcome !== "ok") throw new Error(`Chat message not counted: ${outcome}`);
       }
 
       const systemPrompt = `You are a product expert. The user has received a product teardown or critique shown below. Answer their follow-up questions using the teardown as your primary reference. Be concise, specific, and insightful. Build on the teardown rather than repeating it. No em dashes. Topic-locked to product strategy.
@@ -1005,24 +1004,6 @@ ${teardownContext}`;
       });
     }
 
-    // ── Daily teardown rate limit ────────────────────────────────────────────
-    if (caller.kind === "user" && !isDevUser) {
-      const { data: usageRow, error: usageError } = await caller.db
-        .from("usage_limits")
-        .select("teardown_count")
-        .eq("user_id", caller.userId)
-        .eq("date", today)
-        .maybeSingle();
-      if (usageError) throw new Error(`Daily limit lookup failed: ${usageError.message}`);
-
-      if ((usageRow?.teardown_count ?? 0) >= DAILY_TEARDOWN_LIMIT) {
-        return jsonResponse(429, {
-          error: "daily_limit_exceeded",
-          message: `You've used all ${DAILY_TEARDOWN_LIMIT} of your teardowns today. Your limit resets at midnight ${tz}.`,
-        });
-      }
-    }
-
     // ── Input validation for critique mode ───────────────────────────────────
     if (mode === "critique") {
       const text = userTeardown?.trim() ?? "";
@@ -1048,6 +1029,32 @@ ${teardownContext}`;
           error: "This doesn't look like a product teardown. Please write or paste your analysis.",
         }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
+    }
+
+    // ── Daily teardown rate limit ────────────────────────────────────────────
+    // Taken before any paid call, so parallel requests can't pass the limit.
+    if (caller.kind === "user" && !isDevUser) {
+      const { userId } = caller;
+      const { data: day, error: reserveError } = await supabase.rpc("reserve_teardown", {
+        p_user_id: userId,
+        p_limit: DAILY_TEARDOWN_LIMIT,
+      });
+      if (reserveError) throw new Error(`Daily limit update failed: ${reserveError.message}`);
+      if (!day) {
+        return jsonResponse(429, {
+          error: "daily_limit_exceeded",
+          message: `You've used all ${DAILY_TEARDOWN_LIMIT} of your teardowns today. Your limit resets at ${formatDailyReset(timezone)}.`,
+        });
+      }
+      releaseSlot = async () => {
+        const { data: released, error } = await supabase.rpc("release_teardown", {
+          p_user_id: userId,
+          p_date: day,
+          p_max_releases: DAILY_RELEASE_LIMIT,
+        });
+        if (error) console.error("release_teardown failed:", error.message);
+        else if (!released) console.error("Daily slot not released: release limit reached");
+      };
     }
 
     // ── Step 1: Generate search queries ─────────────────────────────────────
@@ -1300,15 +1307,6 @@ ${digitalProductsConstraint}`;
     lennysLens = lennysLens.replace(/^#[^\n]*\n+/, "").trim();
     parsed.lennys_lens = lennysLens;
 
-    if (caller.kind === "user" && !isDevUser) {
-      const { error: usageError } = await caller.db.rpc("increment_usage", {
-        p_user_id: caller.userId,
-        p_date: today,
-      });
-      // The teardown is already paid for, so return it even if this failed.
-      if (usageError) console.error("increment_usage failed:", usageError.message);
-    }
-
     if (includeDebug) {
       parsed._eval_debug = {
         corpus_retrieval: corpusRetrieval,
@@ -1321,6 +1319,7 @@ ${digitalProductsConstraint}`;
     });
   } catch (error) {
     console.error("Error:", error.message, error.stack);
+    await releaseSlot?.();
     return new Response(JSON.stringify({ error: error.message }), {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },

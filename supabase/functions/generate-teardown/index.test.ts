@@ -19,6 +19,9 @@ const VALID = jwt({ sub: OWNER_ID, email: "user@example.com", exp }, "valid");
 const DEV = jwt({ sub: OWNER_ID, email: DEV_EMAIL, exp }, "valid-dev");
 const FORGED = jwt({ sub: OWNER_ID, email: DEV_EMAIL, exp }, "forged");
 
+// The day the fake database hands out; deliberately not the real date.
+const DAY = "2026-03-04";
+
 const SECTIONS = {
   product_overview: "Overview.",
   strategy_and_positioning: "Strategy.",
@@ -28,9 +31,11 @@ const SECTIONS = {
 // Fake backend state, reset before each test.
 let authDown: boolean;
 let dbDown: boolean;
-let dailyCount: number | null;
+let dailyCount: number;
+let dailyChatCount: number;
+let releasedCount: number;
+let mainModelDown: boolean;
 let teardown: { id: string; user_id: string; chat_message_count: number } | null;
-let raceChatCount: boolean;
 let env: Record<string, string | undefined>;
 let calls: { method: string; url: URL; headers: Headers; body: string }[];
 let handler: (req: Request) => Promise<Response>;
@@ -55,27 +60,38 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
     }
     if (url.pathname === "/rest/v1/rpc/search_lenny_corpus") return json([]);
 
-    // Mirrors production: only a signed-in user's token has access here.
     const token = req.headers.get("Authorization")?.slice(7);
-    if (dbDown || (token !== VALID && token !== DEV)) {
-      return json({ code: "42501", message: "permission denied" }, 403);
-    }
-    if (url.pathname === "/rest/v1/usage_limits") {
-      return json(dailyCount === null ? [] : [{ teardown_count: dailyCount }]);
-    }
-    if (url.pathname === "/rest/v1/rpc/increment_usage") {
-      dailyCount = (dailyCount ?? 0) + 1;
-      return new Response(null, { status: 204 });
-    }
-    if (url.pathname === "/rest/v1/teardowns") {
-      const owned = teardown && eq("id") === teardown.id && eq("user_id") === teardown.user_id;
-      if (req.method === "GET") return json(owned ? [teardown] : []);
-      if (req.method === "PATCH") {
-        if (raceChatCount) teardown!.chat_message_count++;
-        if (!owned || eq("chat_message_count") !== String(teardown!.chat_message_count)) return json([]);
-        Object.assign(teardown!, JSON.parse(body));
-        return json([{ id: teardown!.id }]);
+    if (dbDown) return json({ code: "57P03", message: "unavailable" }, 500);
+
+    // Mirrors the migration: only service_role may run the counting functions,
+    // and users can read teardowns but the function never writes them directly.
+    if (url.pathname.startsWith("/rest/v1/rpc/")) {
+      if (token !== "service-role") return json({ code: "42501", message: "permission denied" }, 403);
+      const args = JSON.parse(body);
+      if (args.p_user_id !== OWNER_ID) throw new Error(`Counted against ${args.p_user_id}`);
+      switch (url.pathname.slice("/rest/v1/rpc/".length)) {
+        case "reserve_teardown":
+          if (dailyCount >= args.p_limit) return json(null);
+          dailyCount++;
+          return json(DAY);
+        case "release_teardown":
+          if (args.p_date !== DAY) throw new Error(`Released the wrong day: ${args.p_date}`);
+          if (releasedCount >= args.p_max_releases) return json(false);
+          dailyCount--;
+          releasedCount++;
+          return json(true);
+        case "reserve_chat_message":
+          if (args.p_teardown_id !== teardown?.id || teardown?.user_id !== OWNER_ID) return json("not_found");
+          if (teardown.chat_message_count >= args.p_teardown_limit) return json("teardown_limit");
+          if (dailyChatCount >= args.p_daily_limit) return json("daily_limit");
+          teardown.chat_message_count++;
+          dailyChatCount++;
+          return json("ok");
       }
+    }
+    if (url.pathname === "/rest/v1/teardowns" && req.method === "GET" && (token === VALID || token === DEV)) {
+      const owned = teardown && eq("id") === teardown.id && eq("user_id") === teardown.user_id;
+      return json(owned ? [{ id: teardown!.id }] : []);
     }
   }
   if (url.hostname === "api.exa.ai") return json({ results: [] });
@@ -86,6 +102,7 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
         { headers: { "Content-Type": "text/event-stream" } },
       );
     }
+    if (mainModelDown) return json({ type: "error", error: { type: "overloaded_error" } }, 529);
     return json({ content: [{ type: "text", text: JSON.stringify(SECTIONS) }] });
   }
   throw new Error(`Unexpected request: ${req.method} ${req.url}`);
@@ -136,9 +153,11 @@ beforeEach(() => {
   env.SCRY_SERVICE_KEY = SERVICE_KEY;
   authDown = false;
   dbDown = false;
-  dailyCount = null;
+  dailyCount = 0;
+  dailyChatCount = 0;
+  releasedCount = 0;
+  mainModelDown = false;
   teardown = { id: TEARDOWN_ID, user_id: OWNER_ID, chat_message_count: 0 };
-  raceChatCount = false;
   calls = [];
 });
 
@@ -163,7 +182,7 @@ describe.each(MODES)("unverified callers in %s mode", (_mode, body) => {
     expect(paidCalls()).toEqual([]);
   });
 
-  it("spends nothing when the limit can't be read", async () => {
+  it("spends nothing when the limit can't be checked", async () => {
     dbDown = true;
     expect((await post(body, as(VALID))).status).toBe(500);
     expect(paidCalls()).toEqual([]);
@@ -193,6 +212,54 @@ describe("signed-in users", () => {
     expect(paidCalls()).toEqual([]);
   });
 
+  it.each([["generate", generate], ["critique", critique]])("counts a %s before paying for it", async (_mode, body) => {
+    await post(body, as(VALID));
+    const reserved = calls.findIndex((c) => c.url.pathname === "/rest/v1/rpc/reserve_teardown");
+    const paid = calls.findIndex((c) => c.url.origin !== SUPABASE_URL);
+    expect(reserved).toBeGreaterThan(-1);
+    expect(reserved).toBeLessThan(paid);
+  });
+
+  it("does not let parallel requests pass the limit", async () => {
+    dailyCount = 3;
+    const statuses = (await Promise.all(Array.from({ length: 6 }, () => post(generate, as(VALID))))).map((r) => r.status);
+    expect(statuses.sort()).toEqual([200, 200, 429, 429, 429, 429]);
+    expect(dailyCount).toBe(5);
+  });
+
+  it("gives the slot back when generation fails", async () => {
+    mainModelDown = true;
+    expect((await post(generate, as(VALID))).status).toBe(500);
+    expect(callsTo("/rest/v1/rpc/reserve_teardown")).toHaveLength(1);
+    expect(dailyCount).toBe(0);
+  });
+
+  it("stops giving slots back after repeated failures", async () => {
+    mainModelDown = true;
+    for (let i = 0; i < 10; i++) expect((await post(generate, as(VALID))).status).toBe(500);
+    calls = [];
+    expect((await post(generate, as(VALID))).status).toBe(429);
+    expect(paidCalls()).toEqual([]);
+  });
+
+  it("does not use a slot for a critique it rejects", async () => {
+    expect((await post({ ...critique, userTeardown: "Too short" }, as(VALID))).status).toBe(400);
+    expect(dailyCount).toBe(0);
+  });
+
+  it.each([
+    ["UTC", "12:00 AM UTC"],
+    ["Asia/Kolkata", "5:30 AM GMT+5:30"],
+    ["Not/AZone", "12:00 AM UTC"],
+    [undefined, "12:00 AM UTC"],
+  ])("uses the timezone %s only to word the reset time", async (timezone, expected) => {
+    dailyCount = 5;
+    const res = await post({ ...generate, timezone }, as(VALID));
+    expect(res.status).toBe(429);
+    expect((await res.json()).message.replace(/\s/g, " ")).toContain(`resets at ${expected}.`);
+    expect(JSON.parse(callsTo("/rest/v1/rpc/reserve_teardown")[0].body)).toEqual({ p_user_id: OWNER_ID, p_limit: 5 });
+  });
+
   it("does not return debug data", async () => {
     const res = await post({ ...generate, debug: true }, as(VALID));
     expect(await res.json()).not.toHaveProperty("_eval_debug");
@@ -211,6 +278,7 @@ describe("chat", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('{"text":"Hello"}');
     expect(teardown!.chat_message_count).toBe(1);
+    expect(dailyChatCount).toBe(1);
   });
 
   it("stops at the message limit", async () => {
@@ -218,6 +286,21 @@ describe("chat", () => {
     const res = await post(chat, as(VALID));
     expect(res.status).toBe(429);
     expect(paidCalls()).toEqual([]);
+  });
+
+  it("stops at the daily message limit, whichever teardown is used", async () => {
+    dailyChatCount = 50;
+    const res = await post(chat, as(VALID));
+    expect(res.status).toBe(429);
+    expect(await res.json()).toMatchObject({ error: "daily_chat_limit_exceeded", message: expect.any(String) });
+    expect(teardown!.chat_message_count).toBe(0);
+    expect(paidCalls()).toEqual([]);
+  });
+
+  it("exempts the verified developer account", async () => {
+    teardown!.chat_message_count = 10;
+    expect((await post(chat, as(DEV))).status).toBe(200);
+    expect(teardown!.chat_message_count).toBe(10);
   });
 
   it("refuses a teardown the caller does not own", async () => {
@@ -233,10 +316,10 @@ describe("chat", () => {
     expect(paidCalls()).toEqual([]);
   });
 
-  it("does not answer a message it could not count", async () => {
-    raceChatCount = true;
-    expect((await post(chat, as(VALID))).status).toBe(409);
-    expect(paidCalls()).toEqual([]);
+  it("does not let parallel messages pass the limit", async () => {
+    teardown!.chat_message_count = 8;
+    const statuses = (await Promise.all(Array.from({ length: 4 }, () => post(chat, as(VALID))))).map((r) => r.status);
+    expect(statuses.sort()).toEqual([200, 200, 429, 429]);
   });
 });
 
@@ -248,7 +331,7 @@ describe("service callers", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ product_overview: "Overview." });
     expect(callsTo("/auth/v1/user")).toEqual([]);
-    expect(callsTo("/rest/v1/rpc/increment_usage")).toEqual([]);
+    expect(callsTo("/rest/v1/rpc/reserve_teardown")).toEqual([]);
   });
 
   it("returns debug data to the eval script", async () => {
