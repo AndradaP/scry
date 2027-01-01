@@ -1,6 +1,8 @@
 
 [functions.generate-teardown]
 enabled = true
+# The function authenticates every request itself (auth.ts): user tokens are
+# verified with Supabase Auth, and scripts without a user send a service key.
 verify_jwt = false
 import_map = "./functions/generate-teardown/deno.json"
 # Uncomment to specify a custom file path to the entrypoint.
