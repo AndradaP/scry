@@ -8,27 +8,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "../../.env.local") });
 
 const MODEL = "claude-opus-5-5";
-const DEV_EMAIL = "ioana.andrada.api@gmail.com";
 
 const supabase = createClient(
   process.env.VITE_SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-function base64url(obj) {
-  return Buffer.from(JSON.stringify(obj)).toString("base64url");
-}
-
-// generate-teardown never verifies the JWT signature (getUserFromJwt just
-// base64-decodes the payload), so any 3-part token with this email bypasses
-// its rate limits the same way the real dev account does.
-function devBypassJwt() {
-  const header = base64url({ alg: "none", typ: "JWT" });
-  const payload = base64url({ email: DEV_EMAIL, sub: "eval-script" });
-  return `${header}.${payload}.unsigned`;
-}
-
 async function runScry(product) {
+  // Same value as the function's SCRY_SERVICE_KEY secret in Supabase.
+  if (!process.env.SCRY_SERVICE_KEY) {
+    throw new Error("SCRY_SERVICE_KEY is not set in .env.local");
+  }
   const prompt = singleProductPrompt(product);
   const res = await fetch(
     `${process.env.VITE_SUPABASE_URL}/functions/v1/generate-teardown`,
@@ -36,8 +26,7 @@ async function runScry(product) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${devBypassJwt()}`,
-        apikey: process.env.VITE_SUPABASE_ANON_KEY,
+        "x-scry-service-key": process.env.SCRY_SERVICE_KEY,
       },
       body: JSON.stringify({
         productName: product,

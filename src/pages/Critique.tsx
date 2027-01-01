@@ -89,7 +89,8 @@ const Critique = () => {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session?.user?.id) return;
       if (session.user.email === "ioana.andrada.api@gmail.com") return;
-      const today = new Date().toLocaleDateString("en-CA");
+      // The server counts by UTC day.
+      const today = new Date().toISOString().slice(0, 10);
       const { data } = await supabase
         .from("usage_limits")
         .select("teardown_count")
