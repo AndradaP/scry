@@ -2,6 +2,9 @@
 # missing, so an outage (a retired model, a cut-off response) is noticed even
 # when nobody is using the app. GitHub emails on a failed scheduled run.
 #
+# Requires one repo secret, SCRY_SERVICE_KEY, with the same value as the
+# Supabase Edge Function secret of that name.
+#
 # Each run costs one teardown. GitHub pauses schedules in public repos after
 # 60 days without repo activity; re-enable from the Actions tab.
 name: Health Check
@@ -26,3 +29,5 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/health-check.mjs
+        env:
+          SCRY_SERVICE_KEY: ${{ secrets.SCRY_SERVICE_KEY }}
