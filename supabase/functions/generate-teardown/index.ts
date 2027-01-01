@@ -60,6 +60,14 @@ function extractText(data: unknown): string {
     .trim();
 }
 
+// Opus thinking tokens count toward max_tokens, so a limit sized for the
+// visible answer alone can be used up before the answer finishes (or starts).
+// Keep max_tokens well above the expected output on the Opus calls, and use
+// this to report a cutoff as a cutoff rather than as a JSON or empty-reply error.
+function wasCutOff(data: unknown): boolean {
+  return (data as { stop_reason?: unknown })?.stop_reason === "max_tokens";
+}
+
 const DIMENSION_SEEDS = [
   "positioning|differentiation|competitive moat",
   "feature design|usability|interaction design",
@@ -701,12 +709,16 @@ RULES:
     },
     body: JSON.stringify({
       model: "claude-opus-5-5",
-      max_tokens: 400,
+      max_tokens: 4000,
+      output_config: { effort: "low" },
       messages: [{ role: "user", content: prompt }],
     }),
   });
 
   const data = await response.json();
+  if (wasCutOff(data)) {
+    console.error("Lenny's Lens cut off at max_tokens:", JSON.stringify(data.usage));
+  }
   const text = extractText(data);
   if (!text) {
     console.error("Lenny's Lens API error:", JSON.stringify(data));
@@ -725,11 +737,17 @@ async function callMainModel(systemPrompt: string, userMessage: string): Promise
     },
     body: JSON.stringify({
       model: "claude-opus-5-5",
-      max_tokens: 3500,
+      max_tokens: 16000,
+      output_config: { effort: "low" },
       system: systemPrompt,
       messages: [{ role: "user", content: userMessage }],
     }),
   }).then(r => r.json());
+
+  if (wasCutOff(mainResponse)) {
+    console.error("callMainModel cut off at max_tokens:", JSON.stringify(mainResponse.usage));
+    throw new Error("Claude response cut off at max_tokens");
+  }
 
   const text = extractText(mainResponse);
   if (!text) {
@@ -899,7 +917,8 @@ ${teardownContext}`;
         },
         body: JSON.stringify({
           model: "claude-opus-5-5",
-          max_tokens: 2000,
+          max_tokens: 8000,
+          output_config: { effort: "low" },
           stream: true,
           system: systemPrompt,
           messages,
@@ -937,6 +956,8 @@ ${teardownContext}`;
                 const parsed = JSON.parse(data);
                 if (parsed.type === "content_block_delta" && parsed.delta?.type === "text_delta") {
                   await writer.write(encoder.encode(`data: ${JSON.stringify({ text: parsed.delta.text })}\n\n`));
+                } else if (parsed.type === "message_delta" && wasCutOff(parsed.delta)) {
+                  console.error("Chat reply cut off at max_tokens:", JSON.stringify(parsed.usage));
                 }
               } catch { /* skip malformed */ }
             }
